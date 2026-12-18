@@ -2382,6 +2382,7 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     vector<attribute_extent> data_extents, wof_extents;
     bool data_first_extent = false, wof_first_extent = false;
     vector<link_candidate> link_candidates;
+    bool incomplete = false;
 
     static const uint32_t sector_size = 0x1000; // FIXME
 
@@ -2805,7 +2806,7 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
         }
 
         if (!data_first_extent || !problems.empty())
-            incomplete_inodes++;
+            incomplete = true;
     }
 
     if (!wof_extents.empty()) {
@@ -2826,7 +2827,7 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
         }
 
         if (!wof_first_extent || !problems.empty())
-            incomplete_inodes++;
+            incomplete = true;
     }
 
     vector<const link_candidate*> kept;
@@ -2901,6 +2902,11 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
     if (links.empty())
         return false; // don't create orphaned inodes
+
+    // Counted only now, as the warnings are only printed for a record that
+    // is converted.
+    if (incomplete)
+        incomplete_inodes++;
 
     // FIXME - form user.EA xattr from EAs we don't recognize
 
