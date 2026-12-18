@@ -39,6 +39,7 @@
 #include <map>
 #include <unordered_map>
 #include <set>
+#include <unordered_set>
 #include <getopt.h>
 #include <assert.h>
 
@@ -138,6 +139,7 @@ static list<relocation> relocs;
 static uint64_t device_size, orig_device_size;
 static bool reloc_last_sector = false;
 static uint64_t mapped_inodes = 0, rewritten_inodes = 0, inline_inodes = 0, incomplete_inodes = 0, unlisted_inodes = 0;
+static uint64_t relinked_inodes = 0, unlinked_index_entries = 0;
 static uint64_t last_chunk_end;
 
 static const uint64_t stripe_length = 0x10000;
@@ -2094,19 +2096,53 @@ public:
 
     struct choice {
         vector<const link_candidate*> keep;
-        bool other_name = false; // kept as the index lists the record, but under another name
         uint64_t left_out = 0; // the first folder whose name for the record was left out
         bool left_out_unlisted = false; // ... as its index does not list it, not as it is not converted
     };
 
+    // An index entry that no converted link used, with the name the index gives.
+    struct unlinked_entry {
+        uint64_t record;
+        u16string name;
+        bool dos;
+    };
+
+    // Why a record's own $FILE_NAMEs did not get it converted; reported only if
+    // no folder's index gets it converted either.
+    struct skip_reason {
+        string path;
+        uint64_t folder;
+        bool unlisted;
+    };
+
     choice choose_links(uint64_t inode, const vector<link_candidate>& links, bool is_dir);
     bool dir_converted(uint64_t dir);
+    void mark_linked(uint64_t dir, uint64_t inode, u16string_view name);
+    vector<unlinked_entry> unlinked_entries(uint64_t dir);
+
+    bool in_mft_bitmap(uint64_t inode) const {
+        return inode / 8 < mftbmp.size() && (mftbmp[inode / 8] & (1 << (inode % 8)));
+    }
+
+    vector<uint64_t> converted_dirs; // in the order they were converted
+    unordered_set<uint64_t> skipped_on_purpose; // encrypted files and page files
+    map<uint64_t, skip_reason> skipped;
 
 private:
+    struct index_item {
+        uint64_t record;
+        uint64_t hash;
+        bool dos;
+        bool linked; // a converted link uses this entry
+    };
+
     struct dir_index {
         bool readable = false;
-        vector<pair<uint64_t, uint64_t>> entries; // record and name hash, sorted, DOS names included
+        vector<index_item> entries; // sorted by record and name hash, DOS names included
     };
+
+    index_item* find_entry(dir_index& di, uint64_t inode, uint64_t hash);
+    bool has_long_name(dir_index& di, uint64_t inode);
 
     enum class dir_state : uint8_t {
         checking,
@@ -2134,10 +2170,13 @@ link_checker::dir_index& link_checker::get_index(uint64_t dir) {
             ntfs_file f(dev, dir);
 
             read_directory_index(dev, f, [&](uint64_t ref, const FILE_NAME& fn) {
-                di.entries.emplace_back(ref, name_hash(u16string_view(fn.FileName, fn.FileNameLength)));
+                di.entries.emplace_back(ref, name_hash(u16string_view(fn.FileName, fn.FileNameLength)),
+                                        fn.Namespace == file_name_type::DOS, false);
             });
 
-            sort(di.entries.begin(), di.entries.end());
+            sort(di.entries.begin(), di.entries.end(), [](const index_item& a, const index_item& b) {
+                return a.record < b.record || (a.record == b.record && a.hash < b.hash);
+            });
             di.entries.shrink_to_fit();
             di.readable = true;
         } catch (const exception& e) {
@@ -2152,83 +2191,105 @@ link_checker::dir_index& link_checker::get_index(uint64_t dir) {
     return di;
 }
 
+link_checker::index_item* link_checker::find_entry(dir_index& di, uint64_t inode, uint64_t hash) {
+    auto it = lower_bound(di.entries.begin(), di.entries.end(), make_pair(inode, hash),
+                          [](const index_item& e, const pair<uint64_t, uint64_t>& k) {
+        return e.record < k.first || (e.record == k.first && e.hash < k.second);
+    });
+
+    if (it == di.entries.end() || it->record != inode || it->hash != hash)
+        return nullptr;
+
+    return &*it;
+}
+
+bool link_checker::has_long_name(dir_index& di, uint64_t inode) {
+    auto it = lower_bound(di.entries.begin(), di.entries.end(), inode, [](const index_item& e, uint64_t k) {
+        return e.record < k;
+    });
+
+    for (; it != di.entries.end() && it->record == inode; it++) {
+        if (!it->dos)
+            return true;
+    }
+
+    return false;
+}
+
 link_checker::choice link_checker::choose_links(uint64_t inode, const vector<link_candidate>& links, bool is_dir) {
     choice c;
 
-    auto left_out = [&](uint64_t dir, bool unlisted) {
+    for (const auto& l : links) {
+        bool unlisted;
+
+        if (!dir_converted(l.parent))
+            unlisted = false;
+        else {
+            auto& di = get_index(l.parent);
+
+            if (!di.readable || find_entry(di, inode, name_hash(l.name))) {
+                if (!is_dir || c.keep.empty())
+                    c.keep.push_back(&l);
+
+                continue;
+            }
+
+            unlisted = true;
+        }
+
         if (c.left_out == 0) {
-            c.left_out = dir;
+            c.left_out = l.parent;
             c.left_out_unlisted = unlisted;
         }
-    };
-
-    // Asked once per link: a "no" met inside a loop of parents is not
-    // remembered, and asking again in the second pass would make the time
-    // double with each level of folders below such a loop.
-    vector<bool> converted(links.size());
-
-    for (size_t i = 0; i < links.size(); i++) {
-        const auto& l = links[i];
-
-        converted[i] = dir_converted(l.parent);
-
-        if (!converted[i]) {
-            left_out(l.parent, false);
-            continue;
-        }
-
-        const auto& di = get_index(l.parent);
-
-        if (!di.readable || binary_search(di.entries.begin(), di.entries.end(), make_pair(inode, name_hash(l.name)))) {
-            if (!is_dir || c.keep.empty())
-                c.keep.push_back(&l);
-        } else
-            left_out(l.parent, true);
     }
 
-    if (!c.keep.empty())
-        return c;
-
-    // No index lists the record under any of the names in it. If a folder's
-    // index lists it under another name (its DOS name only, say), keep it
-    // rather than lose a file NTFS shows, unless the name in the record is
-    // one the index gives to a different record.
-    for (size_t i = 0; i < links.size(); i++) {
-        const auto& l = links[i];
-
-        if (!converted[i])
-            continue;
-
-        const auto& di = get_index(l.parent);
-        auto it = lower_bound(di.entries.begin(), di.entries.end(), make_pair(inode, (uint64_t)0));
-
-        if (it == di.entries.end() || it->first != inode)
-            continue;
-
-        auto h = name_hash(l.name);
-        bool taken = false;
-
-        for (const auto& e : di.entries) {
-            if (e.second == h && e.first != inode) {
-                taken = true;
-                break;
-            }
-        }
-
-        if (taken)
-            continue;
-
-        c.keep.push_back(&l);
-        c.other_name = true;
-
-        if (c.left_out == l.parent)
-            c.left_out = 0;
-
-        if (is_dir)
-            break;
-    }
+    // A record that an index lists only under another name, or in another
+    // folder, is left to link_from_indexes(), which uses the index's name.
 
     return c;
+}
+
+void link_checker::mark_linked(uint64_t dir, uint64_t inode, u16string_view name) {
+    auto it = indexes.find(dir);
+
+    if (it == indexes.end() || !it->second.readable)
+        return;
+
+    if (auto e = find_entry(it->second, inode, name_hash(name)))
+        e->linked = true;
+}
+
+vector<link_checker::unlinked_entry> link_checker::unlinked_entries(uint64_t dir) {
+    auto& di = get_index(dir);
+    vector<unlinked_entry> ret;
+
+    // A DOS name is only wanted for a record the folder lists under no other.
+    auto wanted = [&](const index_item& e) {
+        return !e.linked && e.record >= first_ntfs_inode && !skipped_on_purpose.contains(e.record) &&
+               (!e.dos || !has_long_name(di, e.record));
+    };
+
+    if (!di.readable || none_of(di.entries.begin(), di.entries.end(), wanted))
+        return ret;
+
+    // The names are not kept, so read the index again for them.
+    try {
+        ntfs_file f(dev, dir);
+
+        read_directory_index(dev, f, [&](uint64_t ref, const FILE_NAME& fn) {
+            u16string_view name(fn.FileName, fn.FileNameLength);
+            auto e = find_entry(di, ref, name_hash(name));
+
+            if (e && wanted(*e))
+                ret.emplace_back(ref, u16string(name), e->dos);
+        });
+    } catch (const exception& e) {
+        clear_line();
+        print(stderr, "Could not read the index of folder record {} again: {}\n", dir, e.what());
+        ret.clear();
+    }
+
+    return ret;
 }
 
 // Mirrors the decisions add_inode() makes for a folder, so that nothing is
@@ -2294,9 +2355,12 @@ bool link_checker::dir_converted(uint64_t dir) {
     return ret;
 }
 
-static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir, runs_t& runs,
+// Returns whether the inode was created. forced, when given, is the only link
+// to use: one that a folder's index lists, for a record whose own $FILE_NAMEs
+// did not get it converted.
+static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir, runs_t& runs,
                       ntfs_file& secure, ntfs& dev, const list<uint64_t>& skiplist, link_checker& checker,
-                      btrfs_compression_type opt_compression, bool nocsum) {
+                      btrfs_compression_type opt_compression, bool nocsum, const link_candidate* forced = nullptr) {
     btrfs_inode_item ii;
     uint64_t file_size = 0;
     list<mapping> mappings, wof_mappings;
@@ -2323,7 +2387,7 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     ntfs_file f(dev, ntfs_inode);
 
     if (f.is_extension_record())
-        return;
+        return false;
 
     if (!f.is_in_use()) {
         // Records 16 to 23 can be marked in the MFT bitmap without being used.
@@ -2332,7 +2396,7 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
             print(stderr, "Skipping record {}: marked in use in the MFT bitmap, but the record itself is not in use\n", ntfs_inode);
         }
 
-        return;
+        return false;
     }
 
     is_dir = f.is_directory();
@@ -2381,6 +2445,7 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
                         print(stderr, "Skipping encrypted inode {:x} ({})\n", inode - inode_offset, filename);
                         skipping = true;
+                        checker.skipped_on_purpose.insert(ntfs_inode);
                         return true;
                     }
 
@@ -2719,7 +2784,7 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     });
 
     if (skipping)
-        return;
+        return false;
 
     if (!data_extents.empty()) {
         vector<string> problems;
@@ -2760,13 +2825,28 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
             incomplete_inodes++;
     }
 
-    {
-        auto choice = checker.choose_links(ntfs_inode, link_candidates, is_dir);
+    vector<const link_candidate*> kept;
+    bool relinked = false;
 
-        // Anything inside this folder was converted or not by what
-        // dir_converted() said about it, so do the same.
-        if (is_dir && !choice.keep.empty() && !checker.dir_converted(ntfs_inode))
-            choice.keep.clear();
+    {
+        link_checker::choice choice;
+
+        if (forced) {
+            choice.keep.push_back(forced);
+
+            relinked = none_of(link_candidates.begin(), link_candidates.end(), [&](const link_candidate& c) {
+                return c.parent == forced->parent && c.name == forced->name;
+            });
+        } else {
+            choice = checker.choose_links(ntfs_inode, link_candidates, is_dir);
+
+            // Anything inside this folder was converted or not by what
+            // dir_converted() said about it, so do the same.
+            if (is_dir && !choice.keep.empty() && !checker.dir_converted(ntfs_inode))
+                choice.keep.clear();
+        }
+
+        kept = choice.keep;
 
         for (const auto* c : choice.keep) {
             auto name2 = utf16_to_utf8(c->name);
@@ -2793,37 +2873,30 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                 links.emplace_back(c->parent, name2);
         }
 
-        if (choice.other_name && !links.empty())
-            add_warning("Its folder's index lists it under a different name; keeping the name {}.", get<1>(links.front()));
-
         if (choice.left_out != 0) {
             if (filename.empty())
                 filename = f.get_filename();
 
-            clear_line();
-
             if (!links.empty()) {
+                clear_line();
                 print(stderr, "Record {} ({}): leaving out its name in folder record {}, {}\n", ntfs_inode, filename, choice.left_out,
                       choice.left_out_unlisted ? "whose index does not list it" : "which is not converted");
-            } else if (choice.left_out_unlisted)
-                print(stderr, "Skipping orphaned record {} ({}): the index of its folder (record {}) does not list it\n", ntfs_inode, filename, choice.left_out);
-            else
-                print(stderr, "Skipping record {} ({}): its folder (record {}) is not converted\n", ntfs_inode, filename, choice.left_out);
-
-            if (links.empty())
-                unlisted_inodes++;
+            } else // reported later, unless an index gets it converted
+                checker.skipped.insert_or_assign(ntfs_inode, link_checker::skip_reason{filename, choice.left_out, choice.left_out_unlisted});
         }
     }
 
     // skip page files
     if (!is_dir && links.size() == 1 && get<0>(links.front()) == NTFS_ROOT_DIR_INODE) {
         if (string_eq_ci(get<1>(links.front()), "pagefile.sys") || string_eq_ci(get<1>(links.front()), "hiberfil.sys") ||
-            string_eq_ci(get<1>(links.front()), "swapfile.sys"))
-            return;
+            string_eq_ci(get<1>(links.front()), "swapfile.sys")) {
+            checker.skipped_on_purpose.insert(ntfs_inode);
+            return false;
+        }
     }
 
     if (links.empty())
-        return; // don't create orphaned inodes
+        return false; // don't create orphaned inodes
 
     // FIXME - form user.EA xattr from EAs we don't recognize
 
@@ -3521,6 +3594,32 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
             link_inode(r, inode, get<0>(l) + inode_offset, get<1>(l), item_type);
     }
 
+    for (const auto* c : kept) {
+        checker.mark_linked(c->parent, ntfs_inode, c->name);
+    }
+
+    if (is_dir)
+        checker.converted_dirs.push_back(ntfs_inode);
+
+    if (relinked) {
+        string where;
+
+        if (forced->parent != NTFS_ROOT_DIR_INODE) {
+            try {
+                where = ntfs_file(dev, forced->parent).get_filename();
+            } catch (...) {
+                where = "?";
+            }
+        }
+
+        if (filename.empty())
+            filename = f.get_filename();
+
+        clear_line();
+        print(stderr, "Record {} ({}): converting it as {}\\{}, where its folder's index lists it\n", ntfs_inode, filename, where, get<1>(links.front()));
+        relinked_inodes++;
+    }
+
     if (!sd.empty()) {
         // FIXME - omit SD if only one hard link and implied from parent?
         xattrs.emplace(EA_NTACL, make_pair(EA_NTACL_HASH, sd));
@@ -3557,6 +3656,151 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     for (const auto& xa : xattrs) {
         // FIXME - collisions (make hash key of map?)
         set_xattr(r, inode, xa.first, get<0>(xa.second), get<1>(xa.second));
+    }
+
+    return true;
+}
+
+static bool inode_converted(root& r, uint64_t ntfs_inode) {
+    return ntfs_inode == NTFS_ROOT_DIR_INODE ||
+           r.items.count(btrfs_key{ntfs_inode + inode_offset, btrfs_key_type::INODE_ITEM, 0}) != 0;
+}
+
+static bool name_taken(root& r, uint64_t dir, string_view name) {
+    auto hash = calc_crc32c(0xfffffffe, (const uint8_t*)name.data(), (uint32_t)name.length());
+    auto it = r.items.find(btrfs_key{dir, btrfs_key_type::DIR_ITEM, hash});
+
+    if (it == r.items.end())
+        return false;
+
+    auto sv = string_view((const char*)it->second.data(), it->second.size());
+
+    while (sv.size() >= sizeof(btrfs_dir_item)) {
+        const auto& di = *(const btrfs_dir_item*)sv.data();
+        size_t len = sizeof(btrfs_dir_item) + di.name_len + di.data_len;
+
+        if (sv.size() < len)
+            break;
+
+        if (sv.substr(sizeof(btrfs_dir_item), di.name_len) == name)
+            return true;
+
+        sv = sv.substr(len);
+    }
+
+    return false;
+}
+
+static btrfs_dir_item_type dir_item_type(uint32_t mode) {
+    switch (mode & __S_IFMT) {
+        case __S_IFDIR:
+            return btrfs_dir_item_type::dir;
+
+        case __S_IFCHR:
+            return btrfs_dir_item_type::chrdev;
+
+        case __S_IFBLK:
+            return btrfs_dir_item_type::blkdev;
+
+        case __S_IFIFO:
+            return btrfs_dir_item_type::fifo;
+
+        case __S_IFSOCK:
+            return btrfs_dir_item_type::sock;
+
+        case __S_IFLNK:
+            return btrfs_dir_item_type::symlink;
+
+        default:
+            return btrfs_dir_item_type::reg_file;
+    }
+}
+
+// NTFS shows a file where a folder's index lists it, whatever the record's
+// own $FILE_NAME says. Link what the indexes of converted folders list but no
+// record's $FILE_NAME led to, under the index's folder and name: as a record
+// converted now, or as one more name of a file already converted.
+static void link_from_indexes(root& r, ntfs& dev, runs_t& runs, ntfs_file& secure, const list<uint64_t>& skiplist,
+                              link_checker& checker, btrfs_compression_type compression, bool nocsum) {
+    checker.converted_dirs.insert(checker.converted_dirs.begin(), NTFS_ROOT_DIR_INODE);
+
+    // converted_dirs grows as folders are converted here
+    for (size_t i = 0; i < checker.converted_dirs.size(); i++) {
+        auto dir = checker.converted_dirs[i];
+        auto entries = checker.unlinked_entries(dir);
+
+        // a DOS name only for a record not converted by its long name
+        stable_partition(entries.begin(), entries.end(), [](const link_checker::unlinked_entry& e) {
+            return !e.dos;
+        });
+
+        for (const auto& e : entries) {
+            if (e.dos && inode_converted(r, e.record))
+                continue;
+
+            auto name = utf16_to_utf8(e.name);
+
+            if (name.length() > 255) {
+                name = name.substr(0, 255);
+                fix_truncated_utf8(name);
+            }
+
+            uint64_t bdir = dir == NTFS_ROOT_DIR_INODE ? BTRFS_FIRST_FREE_OBJECTID : dir + inode_offset;
+
+            auto not_linked = [&](string_view why) {
+                clear_line();
+                print(stderr, "Folder record {} lists record {} as {}, but it was not converted{}\n", dir, e.record, name, why);
+                unlinked_index_entries++;
+            };
+
+            if (name_taken(r, bdir, name)) {
+                not_linked(" there: the folder already has an entry with that name");
+                continue;
+            }
+
+            if (inode_converted(r, e.record)) {
+                auto& ii = *(btrfs_inode_item*)r.items.at(btrfs_key{e.record + inode_offset, btrfs_key_type::INODE_ITEM, 0}).data();
+
+                if (__S_ISTYPE(ii.mode, __S_IFDIR)) {
+                    not_linked(" there: it is a folder, already converted elsewhere");
+                    continue;
+                }
+
+                link_inode(r, e.record + inode_offset, bdir, name, dir_item_type(ii.mode));
+                ii.nlink++;
+                checker.mark_linked(dir, e.record, e.name);
+
+                clear_line();
+                print(stderr, "Record {}: also converting it as {} in folder record {}, whose index lists it\n", e.record, name, dir);
+                relinked_inodes++;
+                continue;
+            }
+
+            if (!checker.in_mft_bitmap(e.record)) {
+                not_linked(": the MFT bitmap marks the record free");
+                continue;
+            }
+
+            link_candidate forced{dir, e.name};
+            bool is_dir;
+
+            if (!add_inode(r, e.record + inode_offset, e.record, is_dir, runs, secure, dev, skiplist, checker, compression, nocsum, &forced))
+                not_linked("");
+        }
+    }
+
+    for (const auto& [rec, why] : checker.skipped) {
+        if (inode_converted(r, rec))
+            continue;
+
+        clear_line();
+
+        if (why.unlisted || inode_converted(r, why.folder))
+            print(stderr, "Skipping orphaned record {} ({}): the index of its folder (record {}) does not list it\n", rec, why.path, why.folder);
+        else
+            print(stderr, "Skipping record {} ({}): its folder (record {}) is not converted\n", rec, why.path, why.folder);
+
+        unlisted_inodes++;
     }
 }
 
@@ -3636,6 +3880,13 @@ static void create_inodes(root& r, const buffer_t& mftbmp, ntfs& dev, runs_t& ru
             run.offset++;
             run.length--;
         }
+    }
+
+    try {
+        link_from_indexes(r, dev, runs, secure, skiplist, checker, compression, nocsum);
+    } catch (...) {
+        clear_line();
+        throw;
     }
 
     print("\n");
@@ -4230,6 +4481,12 @@ static void convert(ntfs& dev, btrfs_compression_type compression,
 
     if (unlisted_inodes != 0)
         print(stderr, "Skipped {} records that no converted folder lists; see the messages above.\n", unlisted_inodes);
+
+    if (relinked_inodes != 0)
+        print(stderr, "Converted {} records where a folder's index lists them, not where their own file names say; see the messages above.\n", relinked_inodes);
+
+    if (unlinked_index_entries != 0)
+        print(stderr, "{} folder index entries list records that could not be converted there; see the messages above.\n", unlinked_index_entries);
 
     create_image(image_subvol, dev, runs, image_inode, nocsum);
 
