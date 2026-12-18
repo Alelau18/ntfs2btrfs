@@ -2113,6 +2113,7 @@ public:
         string path;
         uint64_t folder;
         bool unlisted;
+        bool loop = false; // a folder whose chain of parents loops
     };
 
     choice choose_links(uint64_t inode, const vector<link_candidate>& links, bool is_dir);
@@ -2832,6 +2833,7 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
     vector<const link_candidate*> kept;
     bool relinked = false;
+    uint64_t loop_parent = 0;
 
     {
         link_checker::choice choice;
@@ -2847,8 +2849,10 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
             // Anything inside this folder was converted or not by what
             // dir_converted() said about it, so do the same.
-            if (is_dir && !choice.keep.empty() && !checker.dir_converted(ntfs_inode))
+            if (is_dir && !choice.keep.empty() && !checker.dir_converted(ntfs_inode)) {
+                loop_parent = choice.keep.front()->parent;
                 choice.keep.clear();
+            }
         }
 
         kept = choice.keep;
@@ -2888,6 +2892,13 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                       choice.left_out_unlisted ? "whose index does not list it" : "which is not converted");
             } else // reported later, unless an index gets it converted
                 checker.skipped.insert_or_assign(ntfs_inode, link_checker::skip_reason{filename, choice.left_out, choice.left_out_unlisted});
+        }
+
+        if (loop_parent != 0) {
+            if (filename.empty())
+                filename = f.get_filename();
+
+            checker.skipped.insert_or_assign(ntfs_inode, link_checker::skip_reason{filename, loop_parent, false, true});
         }
     }
 
@@ -3812,7 +3823,9 @@ static void link_from_indexes(root& r, ntfs& dev, runs_t& runs, ntfs_file& secur
 
         clear_line();
 
-        if (why.unlisted || inode_converted(r, why.folder))
+        if (why.loop)
+            print(stderr, "Skipping folder record {} ({}): its chain of parent folders, through record {}, loops\n", rec, why.path, why.folder);
+        else if (why.unlisted || inode_converted(r, why.folder))
             print(stderr, "Skipping orphaned record {} ({}): the index of its folder (record {}) does not list it\n", rec, why.path, why.folder);
         else
             print(stderr, "Skipping record {} ({}): its folder (record {}) is not converted\n", rec, why.path, why.folder);
