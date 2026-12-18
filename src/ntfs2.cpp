@@ -1084,6 +1084,9 @@ void ntfs::read(uint64_t offset, uint8_t* buf, size_t length) {
         }
     }
 
+    // where tmpbuf starts; the loop below moves offset on after a short read
+    const uint64_t read_offset = offset;
+
 #ifdef _WIN32
     LARGE_INTEGER posli;
     DWORD read;
@@ -1120,7 +1123,7 @@ void ntfs::read(uint64_t offset, uint8_t* buf, size_t length) {
 #endif
 
     if (orig_buf)
-        memcpy(orig_buf, tmpbuf.data() + orig_offset - offset, orig_length);
+        memcpy(orig_buf, tmpbuf.data() + orig_offset - read_offset, orig_length);
 }
 
 void ntfs::write(uint64_t offset, const uint8_t* buf, size_t length) {
