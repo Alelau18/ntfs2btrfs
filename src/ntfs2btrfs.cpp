@@ -139,7 +139,7 @@ static list<relocation> relocs;
 static uint64_t device_size, orig_device_size;
 static bool reloc_last_sector = false;
 static uint64_t mapped_inodes = 0, rewritten_inodes = 0, inline_inodes = 0, incomplete_inodes = 0, unlisted_inodes = 0;
-static uint64_t relinked_inodes = 0, unlinked_index_entries = 0;
+static uint64_t relinked_inodes = 0, unlinked_index_entries = 0, unreadable_indexes = 0;
 static uint64_t last_chunk_end;
 
 static const uint64_t stripe_length = 0x10000;
@@ -2185,6 +2185,7 @@ link_checker::dir_index& link_checker::get_index(uint64_t dir) {
             clear_line();
             print(stderr, "Could not read the index of folder record {}: {}. Converting its entries without checking them against it.\n",
                   dir, e.what());
+            unreadable_indexes++;
         }
     }
 
@@ -4497,6 +4498,9 @@ static void convert(ntfs& dev, btrfs_compression_type compression,
 
     if (unlinked_index_entries != 0)
         print(stderr, "{} folder index entries list records that could not be converted there; see the messages above.\n", unlinked_index_entries);
+
+    if (unreadable_indexes != 0)
+        print(stderr, "Could not read the index of {} folders, so their entries were converted without checking them against it; see the messages above.\n", unreadable_indexes);
 
     create_image(image_subvol, dev, runs, image_inode, nocsum);
 
