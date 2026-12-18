@@ -142,7 +142,10 @@ static const uint64_t stripe_length = 0x10000;
 static const uint64_t chunk_virt_offset = 0x100000;
 static const uint64_t dummy_inode = 0xffffffffffffffff; // protected data
 
-static const uint64_t first_ntfs_inode = 24;
+// Records 0 to 15 are the NTFS system files and reserved records. Records 16 to
+// 23 are nominally reserved too, but chkdsk and the Linux ntfs3 driver put
+// ordinary files and folders there, so they are converted like any other.
+static const uint64_t first_ntfs_inode = 16;
 
 static const uint64_t data_chunk_size = 128 * 1024 * 1024; // FIXME
 
@@ -2037,8 +2040,18 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
     ntfs_file f(dev, ntfs_inode);
 
-    if (f.file_record->BaseFileRecordSegment.SegmentNumber != 0)
+    if (f.is_extension_record())
         return;
+
+    if (!f.is_in_use()) {
+        // Records 16 to 23 can be marked in the MFT bitmap without being used.
+        if (ntfs_inode >= 24) {
+            clear_line();
+            print(stderr, "Skipping record {}: marked in use in the MFT bitmap, but the record itself is not in use\n", ntfs_inode);
+        }
+
+        return;
+    }
 
     is_dir = f.is_directory();
 

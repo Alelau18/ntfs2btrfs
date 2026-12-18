@@ -470,6 +470,17 @@ public:
         return file_record->Flags & FILE_RECORD_IS_DIRECTORY;
     }
 
+    bool is_in_use() const {
+        return file_record->Flags & FILE_RECORD_SEGMENT_IN_USE;
+    }
+
+    // Extension records of $MFT itself have a base reference with segment
+    // number 0, so the sequence number has to be checked too.
+    bool is_extension_record() const {
+        return file_record->BaseFileRecordSegment.SegmentNumber != 0 ||
+               file_record->BaseFileRecordSegment.SequenceNumber != 0;
+    }
+
     void loop_through_atts(const function<bool(const ATTRIBUTE_RECORD_HEADER&, string_view, u16string_view)>& func);
     string get_filename();
 
