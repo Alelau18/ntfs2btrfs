@@ -3533,6 +3533,39 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     }
 }
 
+// The root folder's inode is made by populate_fstree(); give it the times of
+// the NTFS root, as add_inode() does for everything else.
+static void set_root_times(root& r, ntfs& dev) {
+    try {
+        ntfs_file f(dev, NTFS_ROOT_DIR_INODE);
+        buffer_t standard_info;
+
+        f.loop_through_atts([&](const ATTRIBUTE_RECORD_HEADER& att, string_view res_data, u16string_view) -> bool {
+            if (att.TypeCode != ntfs_attribute::STANDARD_INFORMATION || att.FormCode != NTFS_ATTRIBUTE_FORM::RESIDENT_FORM)
+                return true;
+
+            standard_info.resize(res_data.length());
+            memcpy(standard_info.data(), res_data.data(), res_data.length());
+
+            return false;
+        });
+
+        if (standard_info.size() < offsetof(STANDARD_INFORMATION, OwnerId))
+            return;
+
+        const auto& si = *(const STANDARD_INFORMATION*)standard_info.data();
+        auto& ii = *(btrfs_inode_item*)r.items.at(btrfs_key{BTRFS_FIRST_FREE_OBJECTID, btrfs_key_type::INODE_ITEM, 0}).data();
+
+        ii.otime = win_time_to_unix(si.CreationTime);
+        ii.atime = win_time_to_unix(si.LastAccessTime);
+        ii.mtime = win_time_to_unix(si.LastWriteTime);
+        ii.ctime = win_time_to_unix(si.ChangeTime);
+    } catch (const exception& e) { // shouldn't be fatal
+        clear_line();
+        print(stderr, "Could not set the times of the root folder: {}\n", e.what());
+    }
+}
+
 static void create_inodes(root& r, const buffer_t& mftbmp, ntfs& dev, runs_t& runs, ntfs_file& secure,
                           btrfs_compression_type compression, bool nocsum) {
     list<space> inodes;
@@ -3559,6 +3592,8 @@ static void create_inodes(root& r, const buffer_t& mftbmp, ntfs& dev, runs_t& ru
                 add_inode(r, inode, ntfs_inode, dir, runs, secure, dev, skiplist, checker, compression, nocsum);
             else if (ntfs_inode != NTFS_ROOT_DIR_INODE)
                 populate_skip_list(dev, ntfs_inode, skiplist);
+            else
+                set_root_times(r, dev);
         } catch (...) {
             clear_line();
             throw;
