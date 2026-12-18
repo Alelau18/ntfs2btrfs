@@ -27,6 +27,10 @@ module;
 #include <stdint.h>
 #include <string.h>
 #include <list>
+#include <vector>
+#include <string>
+#include <format>
+#include <limits>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -102,7 +106,9 @@ void read_nonresident_mappings(const ATTRIBUTE_RECORD_HEADER& att, list<mapping>
     if (vdl & (cluster_size - 1))
         max_cluster++;
 
-    if (max_cluster == 0)
+    // Also covers an extent that starts at or beyond the limit, which would
+    // otherwise produce a mapping with a negative length.
+    if (next_vcn >= max_cluster)
         return;
 
     while (true) {
@@ -158,6 +164,79 @@ void read_nonresident_mappings(const ATTRIBUTE_RECORD_HEADER& att, list<mapping>
         if (next_vcn == max_cluster)
             break;
     }
+}
+
+attribute_extent read_attribute_extent(const ATTRIBUTE_RECORD_HEADER& att, uint32_t cluster_size) {
+    attribute_extent ext;
+
+    ext.first_vcn = att.Form.Nonresident.LowestVcn;
+
+    // Parse up to the extent's end rather than up to the valid data length,
+    // which is only known once the extent at VCN 0 has been seen. Some
+    // writers leave HighestVcn 0 for an attribute with a single extent; then
+    // parse the whole mapping pairs array.
+    uint64_t limit = numeric_limits<uint64_t>::max();
+    uint64_t next_vcn = att.Form.Nonresident.HighestVcn + 1;
+
+    if (att.Form.Nonresident.HighestVcn != 0 && next_vcn > ext.first_vcn && next_vcn <= limit / cluster_size)
+        limit = next_vcn * cluster_size;
+
+    read_nonresident_mappings(att, ext.mappings, cluster_size, limit);
+
+    return ext;
+}
+
+list<mapping> join_attribute_extents(vector<attribute_extent>& extents, uint64_t clusters,
+                                     vector<string>& problems) {
+    list<mapping> ret;
+    uint64_t vcn = 0;
+
+    sort(extents.begin(), extents.end(), [](const attribute_extent& a, const attribute_extent& b) {
+        return a.first_vcn < b.first_vcn;
+    });
+
+    for (const auto& ext : extents) {
+        for (auto m : ext.mappings) {
+            if (vcn >= clusters)
+                break;
+
+            if (m.length == 0)
+                continue;
+
+            if (m.vcn + m.length <= vcn) {
+                problems.emplace_back(format("extents overlap at VCN {:x}", m.vcn));
+                continue;
+            }
+
+            if (m.vcn < vcn) {
+                problems.emplace_back(format("extents overlap at VCN {:x}", m.vcn));
+
+                if (m.lcn != 0)
+                    m.lcn += vcn - m.vcn;
+
+                m.length -= vcn - m.vcn;
+                m.vcn = vcn;
+            } else if (m.vcn > vcn) {
+                if (m.vcn >= clusters)
+                    break;
+
+                problems.emplace_back(format("no extent covers VCNs {:x} to {:x}", vcn, m.vcn - 1));
+                ret.emplace_back(0, vcn, m.vcn - vcn);
+                vcn = m.vcn;
+            }
+
+            if (m.vcn + m.length > clusters)
+                m.length = clusters - m.vcn;
+
+            ret.emplace_back(m.lcn, m.vcn, m.length);
+            vcn = m.vcn + m.length;
+        }
+    }
+
+    if (vcn < clusters)
+        problems.emplace_back(format("extents end at VCN {:x}, expected {:x}", vcn, clusters));
+
+    return ret;
 }
 
 buffer_t ntfs_file::read_nonresident_attribute(uint64_t offset, uint32_t length, const ATTRIBUTE_RECORD_HEADER* att) {

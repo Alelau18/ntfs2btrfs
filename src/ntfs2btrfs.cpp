@@ -135,7 +135,7 @@ static btrfs_uuid fs_uuid, chunk_uuid, dev_uuid, subvol_uuid;
 static list<relocation> relocs;
 static uint64_t device_size, orig_device_size;
 static bool reloc_last_sector = false;
-static uint64_t mapped_inodes = 0, rewritten_inodes = 0, inline_inodes = 0;
+static uint64_t mapped_inodes = 0, rewritten_inodes = 0, inline_inodes = 0, incomplete_inodes = 0;
 static uint64_t last_chunk_end;
 
 static const uint64_t stripe_length = 0x10000;
@@ -2032,9 +2032,11 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     uint32_t cluster_size = dev.boot_sector->BytesPerSector * dev.boot_sector->SectorsPerCluster;
     bool processed_data = false, processed_wof_data = false, skipping = false;
     uint16_t compression_unit = 0;
-    uint64_t vdl, wof_vdl;
+    uint64_t vdl = 0, wof_vdl = 0;
     vector<string> warnings;
     map<string, buffer_t> eas;
+    vector<attribute_extent> data_extents, wof_extents;
+    bool data_first_extent = false, wof_first_extent = false;
 
     static const uint32_t sector_size = 0x1000; // FIXME
 
@@ -2062,6 +2064,20 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
         warnings.emplace_back(filename + ": " + format(s, forward<Args>(args)...));
     };
 
+    // Only the extent starting at VCN 0 of a split attribute has valid sizes.
+    // The attributes read in full below are small enough that NTFS would not
+    // normally split them; if it has, the runs in the first extent do not
+    // reach the valid data length, and we say so rather than read part of it.
+    auto split_attribute = [&](const ATTRIBUTE_RECORD_HEADER& att) {
+        list<mapping> m;
+
+        read_nonresident_mappings(att, m, cluster_size, att.Form.Nonresident.ValidDataLength);
+
+        uint64_t end = m.empty() ? 0 : m.back().vcn + m.back().length;
+
+        return end < sector_align(att.Form.Nonresident.ValidDataLength, cluster_size) / cluster_size;
+    };
+
     f.loop_through_atts([&](const ATTRIBUTE_RECORD_HEADER& att, string_view res_data, u16string_view name) -> bool {
         switch (att.TypeCode) {
             case ntfs_attribute::STANDARD_INFORMATION:
@@ -2085,35 +2101,28 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                         return true;
                     }
 
-                    if (att.FormCode == NTFS_ATTRIBUTE_FORM::RESIDENT_FORM && !processed_data) {
-                        file_size = vdl = att.Form.Resident.ValueLength;
-
-                        inline_data.resize(res_data.size());
-                        memcpy(inline_data.data(), res_data.data(), res_data.size());
-                    } else {
+                    if (att.FormCode == NTFS_ATTRIBUTE_FORM::RESIDENT_FORM) {
                         if (!processed_data) {
+                            file_size = vdl = att.Form.Resident.ValueLength;
+
+                            inline_data.resize(res_data.size());
+                            memcpy(inline_data.data(), res_data.data(), res_data.size());
+                        }
+                    } else {
+                        // The extents can come in any order: the attribute list
+                        // gives those in the base record first.
+                        if (att.Form.Nonresident.LowestVcn == 0) {
                             file_size = att.Form.Nonresident.FileSize;
                             compression_unit = att.Form.Nonresident.CompressionUnit;
                             vdl = att.Form.Nonresident.ValidDataLength;
 
                             if (!(att.Flags & ATTRIBUTE_FLAG_COMPRESSION_MASK))
                                 compression_unit = 0;
+
+                            data_first_extent = true;
                         }
 
-                        list<mapping> mappings2;
-                        uint64_t last_vcn;
-
-                        if (mappings.empty())
-                            last_vcn = 0;
-                        else
-                            last_vcn = mappings.back().vcn + mappings.back().length;
-
-                        if (last_vcn < att.Form.Nonresident.LowestVcn)
-                            mappings.emplace_back(0, last_vcn, att.Form.Nonresident.LowestVcn - last_vcn);
-
-                        read_nonresident_mappings(att, mappings2, cluster_size, vdl);
-
-                        mappings.splice(mappings.end(), mappings2);
+                        data_extents.emplace_back(read_attribute_extent(att, cluster_size));
                     }
 
                     processed_data = true;
@@ -2160,34 +2169,33 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                             xattrs.emplace(name2, make_pair(hash, buf));
                         }
                     } else {
-                        if (att.Form.Nonresident.FileSize > max_xattr_size && ads_name != "WofCompressedData") {
-                            add_warning("Skipping overly large ADS :{} ({} > {})", ads_name, att.Form.Nonresident.FileSize, max_xattr_size);
-                            break;
-                        }
-
                         if (ads_name == "WofCompressedData") {
-                            if (!processed_wof_data) {
+                            if (att.FormCode == NTFS_ATTRIBUTE_FORM::RESIDENT_FORM) // a second copy
+                                break;
+
+                            if (att.Form.Nonresident.LowestVcn == 0) {
                                 wof_compressed_data.resize(att.Form.Nonresident.FileSize);
                                 wof_vdl = att.Form.Nonresident.ValidDataLength;
+                                wof_first_extent = true;
                             }
 
-                            list<mapping> mappings2;
-                            uint64_t last_vcn;
-
-                            if (wof_mappings.empty())
-                                last_vcn = 0;
-                            else
-                                last_vcn = wof_mappings.back().vcn + wof_mappings.back().length;
-
-                            if (last_vcn < att.Form.Nonresident.LowestVcn)
-                                wof_mappings.emplace_back(0, last_vcn, att.Form.Nonresident.LowestVcn - last_vcn);
-
-                            read_nonresident_mappings(att, mappings2, cluster_size, wof_vdl);
-
-                            wof_mappings.splice(wof_mappings.end(), mappings2);
+                            wof_extents.emplace_back(read_attribute_extent(att, cluster_size));
 
                             processed_wof_data = true;
                         } else {
+                            if (att.Form.Nonresident.LowestVcn != 0) // sizes are in the first extent
+                                break;
+
+                            if (att.Form.Nonresident.FileSize > max_xattr_size) {
+                                add_warning("Skipping overly large ADS :{} ({} > {})", ads_name, att.Form.Nonresident.FileSize, max_xattr_size);
+                                break;
+                            }
+
+                            if (split_attribute(att)) {
+                                add_warning("Skipping ADS :{} as it is split across file records", ads_name);
+                                break;
+                            }
+
                             list<mapping> ads_mappings;
 
                             read_nonresident_mappings(att, ads_mappings, cluster_size, att.Form.Nonresident.ValidDataLength);
@@ -2272,6 +2280,14 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                     reparse_point.resize(res_data.size());
                     memcpy(reparse_point.data(), res_data.data(), res_data.size());
                 } else {
+                    if (att.Form.Nonresident.LowestVcn != 0) // sizes are in the first extent
+                        break;
+
+                    if (split_attribute(att)) {
+                        add_warning("Skipping reparse point as it is split across file records");
+                        break;
+                    }
+
                     list<mapping> rp_mappings;
 
                     read_nonresident_mappings(att, rp_mappings, cluster_size, att.Form.Nonresident.ValidDataLength);
@@ -2354,6 +2370,14 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                     sd.resize(res_data.size());
                     memcpy(sd.data(), res_data.data(), res_data.size());
                 } else {
+                    if (att.Form.Nonresident.LowestVcn != 0) // sizes are in the first extent
+                        break;
+
+                    if (split_attribute(att)) {
+                        add_warning("Skipping SD as it is split across file records");
+                        break;
+                    }
+
                     if (att.Form.Nonresident.FileSize > max_sd_size) {
                         add_warning("Skipping overly large SD ({} > {})", att.Form.Nonresident.FileSize, max_sd_size);
                         break;
@@ -2388,6 +2412,14 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                 string_view sv;
 
                 if (att.FormCode == NTFS_ATTRIBUTE_FORM::NONRESIDENT_FORM) {
+                    if (att.Form.Nonresident.LowestVcn != 0) // sizes are in the first extent
+                        break;
+
+                    if (split_attribute(att)) {
+                        add_warning("Skipping EAs as they are split across file records");
+                        break;
+                    }
+
                     list<mapping> ea_mappings;
 
                     read_nonresident_mappings(att, ea_mappings, cluster_size, att.Form.Nonresident.ValidDataLength);
@@ -2454,6 +2486,45 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
     if (skipping)
         return;
+
+    if (!data_extents.empty()) {
+        vector<string> problems;
+
+        if (!data_first_extent) {
+            add_warning("Data has no extent at VCN 0, so its size is unknown; converting it as empty.");
+            file_size = vdl = 0;
+        }
+
+        mappings = join_attribute_extents(data_extents, sector_align(vdl, cluster_size) / cluster_size, problems);
+
+        for (const auto& p : problems) {
+            add_warning("data: {}", p);
+        }
+
+        if (!data_first_extent || !problems.empty())
+            incomplete_inodes++;
+    }
+
+    if (!wof_extents.empty()) {
+        vector<string> problems;
+
+        if (!wof_first_extent) {
+            add_warning("WofCompressedData has no extent at VCN 0; ignoring it.");
+            wof_compressed_data.clear();
+            wof_vdl = 0;
+        }
+
+        auto clusters = sector_align(min(wof_vdl, (uint64_t)wof_compressed_data.size()), cluster_size) / cluster_size;
+
+        wof_mappings = join_attribute_extents(wof_extents, clusters, problems);
+
+        for (const auto& p : problems) {
+            add_warning("WofCompressedData: {}", p);
+        }
+
+        if (!wof_first_extent || !problems.empty())
+            incomplete_inodes++;
+    }
 
     // skip page files
     if (links.size() == 1 && get<0>(links.front()) == NTFS_ROOT_DIR_INODE) {
@@ -2649,6 +2720,9 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
         memset(wof_compressed_data.data(), 0, wof_compressed_data.size());
 
         for (const auto& m : wof_mappings) {
+            if (m.lcn == 0) // sparse
+                continue;
+
             dev.read(m.lcn * cluster_size, wof_compressed_data.data() + (m.vcn * cluster_size),
                      (size_t)(m.length * cluster_size));
         }
@@ -3812,6 +3886,9 @@ static void convert(ntfs& dev, btrfs_compression_type compression,
     print("Mapped {} inodes directly.\n", mapped_inodes);
     print("Rewrote {} inodes.\n", rewritten_inodes);
     print("Inlined {} inodes.\n", inline_inodes);
+
+    if (incomplete_inodes != 0)
+        print(stderr, "Warning: the data of {} files could not be read in full; see the messages above.\n", incomplete_inodes);
 
     create_image(image_subvol, dev, runs, image_inode, nocsum);
 

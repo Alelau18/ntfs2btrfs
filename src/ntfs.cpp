@@ -523,9 +523,23 @@ public:
 #endif
 };
 
+// A non-resident attribute too big for one file record is split into
+// extents, each in its own record and covering its own range of VCNs. The
+// base record's $ATTRIBUTE_LIST lists them, in no particular VCN order, and
+// only the extent starting at VCN 0 has valid sizes.
+export struct attribute_extent {
+    uint64_t first_vcn;
+    list<mapping> mappings;
+};
+
 // ntfs.cpp
 export void read_nonresident_mappings(const ATTRIBUTE_RECORD_HEADER& att,
                                       list<mapping>& mappings,
                                       uint32_t cluster_size, uint64_t vdl);
+export attribute_extent read_attribute_extent(const ATTRIBUTE_RECORD_HEADER& att,
+                                              uint32_t cluster_size);
+export list<mapping> join_attribute_extents(vector<attribute_extent>& extents,
+                                            uint64_t clusters,
+                                            vector<string>& problems);
 export void populate_skip_list(ntfs& dev, uint64_t inode,
                                list<uint64_t>& skiplist);
