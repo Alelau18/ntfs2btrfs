@@ -2794,6 +2794,9 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
             file_size = vdl = 0;
         }
 
+        if (vdl > file_size) // corrupt, but nothing past the end of the file is part of it
+            vdl = file_size;
+
         mappings = join_attribute_extents(data_extents, sector_align(vdl, cluster_size) / cluster_size, problems);
 
         for (const auto& p : problems) {
@@ -3410,10 +3413,17 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
             }
         }
 
+        // The last extent stops at the end of the 4096-byte block holding the
+        // end of the file, not at the end of its cluster: Btrfs shows what an
+        // extent covers when a file is extended, and with larger clusters the
+        // rest holds whatever NTFS left there. The extent on disk stays whole.
+        uint64_t data_end = sector_align(file_size, sector_size);
+
         for (const auto& m : mappings) {
             if (m.lcn != 0) { // not sparse
-                ed.ram_bytes = ed.disk_num_bytes = ed.num_bytes = m.length * dev.boot_sector->BytesPerSector * dev.boot_sector->SectorsPerCluster;
-                ii.nbytes += ed.ram_bytes;
+                ed.ram_bytes = ed.disk_num_bytes = m.length * dev.boot_sector->BytesPerSector * dev.boot_sector->SectorsPerCluster;
+                ed.num_bytes = min((uint64_t)ed.ram_bytes, data_end - (m.vcn * cluster_size));
+                ii.nbytes += ed.num_bytes;
 
                 ed.disk_bytenr = (m.lcn * dev.boot_sector->BytesPerSector * dev.boot_sector->SectorsPerCluster) + chunk_virt_offset;
                 ed.offset = 0;
