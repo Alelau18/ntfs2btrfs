@@ -541,5 +541,7 @@ export attribute_extent read_attribute_extent(const ATTRIBUTE_RECORD_HEADER& att
 export list<mapping> join_attribute_extents(vector<attribute_extent>& extents,
                                             uint64_t clusters,
                                             vector<string>& problems);
+export void read_directory_index(ntfs& dev, ntfs_file& dir,
+                                 const function<void(uint64_t, const FILE_NAME&)>& func);
 export void populate_skip_list(ntfs& dev, uint64_t inode,
                                list<uint64_t>& skiplist);

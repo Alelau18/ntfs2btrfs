@@ -31,6 +31,8 @@ module;
 #include <string>
 #include <format>
 #include <limits>
+#include <set>
+#include <memory>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -83,6 +85,9 @@ ntfs_file::ntfs_file(ntfs& dev, uint64_t inode) : dev(dev), inode(inode) {
                  file_record_buf.data(), (uint32_t)dev.file_record_size);
     } else { // read from MFT
         auto str = dev.mft->read(inode * dev.file_record_size, (uint32_t)dev.file_record_size);
+
+        if (str.size() < dev.file_record_size)
+            throw formatted_error("File record {} is beyond the end of the MFT.", inode);
 
         memcpy(file_record_buf.data(), str.data(), (uint32_t)dev.file_record_size); // FIXME - can we avoid copy?
     }
@@ -599,6 +604,188 @@ static void walk_btree(const index_root& ir, const list<mapping>& mappings, cons
     } while (true);
 }
 
+// Reads len bytes at offset off of a non-resident stream, failing rather than
+// returning zeroes for any part that is not mapped.
+static void read_stream(ntfs& dev, const list<mapping>& mappings, uint64_t off, uint8_t* buf, uint32_t len) {
+    uint32_t cluster_size = dev.boot_sector->BytesPerSector * dev.boot_sector->SectorsPerCluster;
+    uint64_t end = off + len;
+
+    for (const auto& m : mappings) {
+        uint64_t mstart = m.vcn * cluster_size, mend = (m.vcn + m.length) * cluster_size;
+
+        if (mend <= off)
+            continue;
+
+        if (mstart > off || m.lcn == 0)
+            break;
+
+        auto n = (uint32_t)(min(mend, end) - off);
+
+        dev.read((m.lcn * cluster_size) + off - mstart, buf, n);
+
+        buf += n;
+        off += n;
+
+        if (off == end)
+            return;
+    }
+
+    throw formatted_error("offset {:x} of the index allocation is not mapped", off);
+}
+
+// Calls func for every file name in a directory's $I30 index, including
+// those in the index's internal nodes. Throws if the index is inconsistent.
+void read_directory_index(ntfs& dev, ntfs_file& dir, const function<void(uint64_t, const FILE_NAME&)>& func) {
+    uint32_t sector_size = dev.boot_sector->BytesPerSector;
+    uint32_t cluster_size = sector_size * dev.boot_sector->SectorsPerCluster;
+
+    buffer_t ir_buf;
+    bool found_root = false;
+    vector<attribute_extent> extents;
+    uint64_t alloc_size = 0;
+
+    // Not ntfs_file::read(), which refuses attributes flagged as compressed or
+    // encrypted: on a folder's index those flags only say how new files in
+    // it are stored.
+    dir.loop_through_atts([&](const ATTRIBUTE_RECORD_HEADER& att, string_view res_data, u16string_view name) -> bool {
+        if (name != u"$I30")
+            return true;
+
+        if (att.TypeCode == ntfs_attribute::INDEX_ROOT) {
+            if (att.FormCode != NTFS_ATTRIBUTE_FORM::RESIDENT_FORM)
+                throw formatted_error("index root is non-resident");
+
+            ir_buf.assign(res_data.begin(), res_data.end());
+            found_root = true;
+        } else if (att.TypeCode == ntfs_attribute::INDEX_ALLOCATION) {
+            if (att.FormCode != NTFS_ATTRIBUTE_FORM::NONRESIDENT_FORM)
+                throw formatted_error("index allocation is resident");
+
+            if (att.Form.Nonresident.LowestVcn == 0)
+                alloc_size = att.Form.Nonresident.FileSize;
+
+            extents.emplace_back(read_attribute_extent(att, cluster_size));
+        }
+
+        return true;
+    });
+
+    if (!found_root)
+        throw formatted_error("index root not found");
+
+    if (ir_buf.size() < offsetof(index_root, node_header) + sizeof(index_node_header))
+        throw formatted_error("index root was truncated");
+
+    const auto& ir = *reinterpret_cast<const index_root*>(ir_buf.data());
+    uint32_t block_size = ir.bytes_per_index_record;
+
+    list<mapping> mappings;
+
+    if (!extents.empty()) {
+        vector<string> problems;
+
+        mappings = join_attribute_extents(extents, sector_align(alloc_size, cluster_size) / cluster_size, problems);
+
+        if (!problems.empty())
+            throw formatted_error("index allocation: {}", problems.front());
+    }
+
+    if (block_size < sector_size || block_size % sector_size != 0 || block_size > 0x10000)
+        throw formatted_error("unexpected index block size {}", block_size);
+
+    // Index entries give a child block's VCN in clusters, or in smaller units
+    // when blocks are smaller than clusters: this program elsewhere assumes
+    // sectors, ntfs-3g 512 bytes. The block's own header says which.
+    vector<uint64_t> units;
+
+    if (block_size >= cluster_size)
+        units.push_back(cluster_size);
+    else {
+        units.push_back(sector_size);
+
+        if (sector_size != 512)
+            units.push_back(512);
+    }
+
+    buffer_t block(block_size);
+    set<uint64_t> visited;
+
+    auto walk = [&](this auto& self, const index_node_header& hdr, size_t avail, unsigned int depth) -> void {
+        if (depth > 64)
+            throw formatted_error("index is too deep");
+
+        if (hdr.total_size > avail || hdr.first_entry < sizeof(index_node_header) || hdr.first_entry > hdr.total_size)
+            throw formatted_error("index node header is invalid");
+
+        // copy the node, as walking a child reuses the block buffer
+        buffer_t node((const uint8_t*)&hdr, (const uint8_t*)&hdr + hdr.total_size);
+        size_t off = hdr.first_entry;
+
+        while (true) {
+            if (off + sizeof(index_entry) > node.size())
+                throw formatted_error("index entry runs past end of node");
+
+            const auto& ent = *reinterpret_cast<const index_entry*>(node.data() + off);
+
+            if (ent.entry_length < sizeof(index_entry) || off + ent.entry_length > node.size())
+                throw formatted_error("index entry length {} is invalid", ent.entry_length);
+
+            if (ent.flags & INDEX_ENTRY_SUBNODE) {
+                if (ent.entry_length < sizeof(index_entry) + sizeof(uint64_t))
+                    throw formatted_error("index entry length {} is invalid", ent.entry_length);
+
+                auto vcn = *(const uint64_t*)((const uint8_t*)&ent + ent.entry_length - sizeof(uint64_t));
+
+                if (!visited.insert(vcn).second)
+                    throw formatted_error("index block {:x} is referenced twice", vcn);
+
+                auto& rec = *reinterpret_cast<index_record*>(block.data());
+                bool found = false;
+
+                for (size_t i = 0; i < units.size() && !found; i++) {
+                    if (vcn > numeric_limits<uint64_t>::max() / units[i])
+                        continue;
+
+                    try {
+                        read_stream(dev, mappings, vcn * units[i], block.data(), block_size);
+                    } catch (...) {
+                        if (i + 1 == units.size())
+                            throw;
+
+                        continue;
+                    }
+
+                    found = rec.MultiSectorHeader.Signature == INDEX_RECORD_MAGIC && rec.vcn == vcn;
+                }
+
+                if (!found)
+                    throw formatted_error("index block {:x} not found", vcn);
+
+                process_fixups(&rec.MultiSectorHeader, block_size, sector_size);
+
+                self(rec.header, block_size - offsetof(index_record, header), depth + 1);
+            }
+
+            if (ent.flags & INDEX_ENTRY_LAST)
+                break;
+
+            if (ent.stream_length < offsetof(FILE_NAME, FileName) || sizeof(index_entry) + ent.stream_length > ent.entry_length)
+                throw formatted_error("index key length {} is invalid", ent.stream_length);
+
+            const auto& fn = *reinterpret_cast<const FILE_NAME*>((const uint8_t*)&ent + sizeof(index_entry));
+
+            if (offsetof(FILE_NAME, FileName) + (fn.FileNameLength * sizeof(char16_t)) > ent.stream_length)
+                throw formatted_error("index key length {} is invalid", ent.stream_length);
+
+            func(ent.file_reference.SegmentNumber, fn);
+
+            off += ent.entry_length;
+        }
+    };
+
+    walk(ir.node_header, ir_buf.size() - offsetof(index_root, node_header), 0);
+}
+
 void populate_skip_list(ntfs& dev, uint64_t inode, list<uint64_t>& skiplist) {
     ntfs_file file(dev, inode);
 
@@ -799,36 +986,63 @@ void ntfs_file::loop_through_atts(const function<bool(const ATTRIBUTE_RECORD_HEA
 string ntfs_file::get_filename() {
     list<u16string> parts;
     ntfs_file* f = this;
+    unique_ptr<ntfs_file> parent;
+    set<uint64_t> seen{inode};
 
+    // This is used for messages about files with problems, so a broken chain
+    // of parents (a loop, or a parent that cannot be read) ends the path
+    // rather than the program.
     do {
         uint64_t dir_num = 0;
 
-        f->loop_through_atts([&](const ATTRIBUTE_RECORD_HEADER& att, string_view res_data, u16string_view) -> bool {
-            if (att.TypeCode != ntfs_attribute::FILE_NAME || att.FormCode != NTFS_ATTRIBUTE_FORM::RESIDENT_FORM)
-                return true;
+        auto get_name = [&]() {
+            f->loop_through_atts([&](const ATTRIBUTE_RECORD_HEADER& att, string_view res_data, u16string_view) -> bool {
+                if (att.TypeCode != ntfs_attribute::FILE_NAME || att.FormCode != NTFS_ATTRIBUTE_FORM::RESIDENT_FORM)
+                    return true;
 
-            auto fn = reinterpret_cast<const FILE_NAME*>(res_data.data());
+                auto fn = reinterpret_cast<const FILE_NAME*>(res_data.data());
 
-            if (fn->Namespace == file_name_type::DOS)
-                return true;
+                if (fn->Namespace == file_name_type::DOS)
+                    return true;
 
-            if (fn->Parent.SegmentNumber != NTFS_ROOT_DIR_INODE)
-                dir_num = fn->Parent.SegmentNumber;
+                if (fn->Parent.SegmentNumber != NTFS_ROOT_DIR_INODE)
+                    dir_num = fn->Parent.SegmentNumber;
 
-            auto name = u16string_view(fn->FileName, fn->FileNameLength);
+                auto name = u16string_view(fn->FileName, fn->FileNameLength);
 
-            parts.emplace_back(name);
+                parts.emplace_back(name);
 
-            return false;
-        });
+                return false;
+            });
+        };
 
-        if (f != this)
-            delete f;
+        if (f == this)
+            get_name();
+        else {
+            try {
+                get_name();
+            } catch (...) {
+                parts.emplace_back(u"?");
+                break;
+            }
+        }
 
-        if (dir_num != 0)
-            f = new ntfs_file(dev, dir_num);
-        else
+        if (dir_num == 0)
             break;
+
+        if (!seen.insert(dir_num).second) {
+            parts.emplace_back(u"...");
+            break;
+        }
+
+        try {
+            parent.reset(new ntfs_file(dev, dir_num));
+        } catch (...) {
+            parts.emplace_back(u"?");
+            break;
+        }
+
+        f = parent.get();
     } while (true);
 
     u16string retw;
