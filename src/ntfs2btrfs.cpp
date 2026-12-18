@@ -3296,17 +3296,30 @@ static void add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                 }
             }
 
-            if (vdl < alloc_size) { // zero end of final sector if necessary
-                uint64_t last_cluster_start = (mappings.back().lcn + mappings.back().length - 1) * cluster_size;
-                uint64_t sector_in_cluster = (vdl % cluster_size) / sector_size * sector_size;
+            if (vdl < alloc_size) { // zero the rest of the cluster holding the valid data length
+                uint64_t vdl_cluster = vdl / cluster_size;
 
-                buffer_t sector(sector_size);
+                // That cluster is not necessarily the last mapped one, and if
+                // it is in a hole there is nothing to zero.
+                for (const auto& m : mappings) {
+                    if (vdl_cluster < m.vcn || vdl_cluster >= m.vcn + m.length)
+                        continue;
 
-                dev.read(last_cluster_start + sector_in_cluster, sector.data(), sector.size());
+                    if (m.lcn != 0) {
+                        uint64_t cluster_start = (m.lcn + vdl_cluster - m.vcn) * cluster_size;
+                        uint64_t sector_in_cluster = (vdl % cluster_size) / sector_size * sector_size;
 
-                memset(sector.data() + (vdl % sector_size), 0, sector_size - (vdl % sector_size));
+                        buffer_t tail(cluster_size - sector_in_cluster);
 
-                dev.write(last_cluster_start + sector_in_cluster, sector.data(), sector.size());
+                        dev.read(cluster_start + sector_in_cluster, tail.data(), tail.size());
+
+                        memset(tail.data() + (vdl % sector_size), 0, tail.size() - (vdl % sector_size));
+
+                        dev.write(cluster_start + sector_in_cluster, tail.data(), tail.size());
+                    }
+
+                    break;
+                }
             }
         }
 
