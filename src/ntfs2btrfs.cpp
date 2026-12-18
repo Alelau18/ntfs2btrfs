@@ -1609,12 +1609,26 @@ static void parse_data_bitmap(ntfs& dev, const buffer_t& bmpdata, runs_t& runs) 
     // FIXME - remove any bits after end of volume
 }
 
+// NTFS times count 100 ns from 1601, Btrfs seconds from 1970, signed, with
+// nanoseconds from 0 to 999999999; so times before 1970 round the seconds
+// down. Doing this unsigned turned them into dates around the year 60000.
 static btrfs_timespec win_time_to_unix(int64_t time) {
-    uint64_t l = (uint64_t)time - 116444736000000000ULL;
+    static const int64_t epoch_diff = 116444736000000000LL;
     btrfs_timespec bt;
 
-    bt.sec = l / 10000000;
-    bt.nsec = (uint32_t)((l % 10000000) * 100);
+    if (time < INT64_MIN + epoch_diff) // not a valid NTFS time
+        time = INT64_MIN + epoch_diff;
+
+    int64_t l = time - epoch_diff;
+    int64_t sec = l / 10000000, rem = l % 10000000;
+
+    if (rem < 0) {
+        sec--;
+        rem += 10000000;
+    }
+
+    bt.sec = (uint64_t)sec;
+    bt.nsec = (uint32_t)(rem * 100);
 
     return bt;
 }
