@@ -50,7 +50,11 @@ import win32;
 
 using namespace std;
 
-static void process_fixups(MULTI_SECTOR_HEADER* header, uint64_t length, unsigned int sector_size) {
+// The update sequence array covers the last two bytes of every 512 bytes,
+// whatever the sector size: ntfs-3g and the Linux ntfs3 driver read it so.
+// Using the sector size corrupted records on volumes with 4096-byte sectors.
+static void process_fixups(MULTI_SECTOR_HEADER* header, uint64_t length, unsigned int) {
+    static const unsigned int sector_size = 512;
     uint64_t sectors;
     uint16_t* seq;
     uint8_t* ptr;
