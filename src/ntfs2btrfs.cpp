@@ -3339,6 +3339,8 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     ii.transid = 1;
 
     if (!is_dir && !reparse_point.empty()) {
+        // the file becomes the reparse buffer, and nothing of its data
+        mappings.clear();
         inline_data = reparse_point;
         file_size = reparse_point.size();
         vdl = inline_data.size();
@@ -3385,6 +3387,21 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
         ed.encryption = 0;
         ed.other_encoding = 0;
         ed.type = btrfs_file_extent_item_type::reg;
+
+        // Nothing after the end of the file is part of it, and
+        // process_mappings() claims for this file the clusters it is given.
+        uint64_t end_vcn = sector_align(file_size, cluster_size) / cluster_size;
+
+        for (auto it = mappings.begin(); it != mappings.end();) {
+            if (it->vcn >= end_vcn)
+                it = mappings.erase(it);
+            else {
+                if (it->vcn + it->length > end_vcn)
+                    it->length = end_vcn - it->vcn;
+
+                it++;
+            }
+        }
 
         process_mappings(dev, inode, mappings, runs);
 
@@ -3455,8 +3472,13 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
         for (const auto& m : mappings) {
             if (m.lcn != 0) { // not sparse
+                uint64_t pos = m.vcn * cluster_size;
+
+                if (pos >= data_end) // not part of the file; the trimming above prevents it
+                    continue;
+
                 ed.ram_bytes = ed.disk_num_bytes = m.length * dev.boot_sector->BytesPerSector * dev.boot_sector->SectorsPerCluster;
-                ed.num_bytes = min((uint64_t)ed.ram_bytes, data_end - (m.vcn * cluster_size));
+                ed.num_bytes = min((uint64_t)ed.ram_bytes, data_end - pos);
                 ii.nbytes += ed.num_bytes;
 
                 ed.disk_bytenr = (m.lcn * dev.boot_sector->BytesPerSector * dev.boot_sector->SectorsPerCluster) + chunk_virt_offset;
