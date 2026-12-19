@@ -140,7 +140,7 @@ static uint64_t device_size, orig_device_size;
 static bool reloc_last_sector = false;
 static uint64_t mapped_inodes = 0, rewritten_inodes = 0, inline_inodes = 0, incomplete_inodes = 0, unlisted_inodes = 0;
 static uint64_t relinked_inodes = 0, unlinked_index_entries = 0, unreadable_indexes = 0, unreread_indexes = 0;
-static uint64_t stale_seq_links = 0;
+static uint64_t stale_seq_links = 0, reparse_data_inodes = 0;
 static uint64_t last_chunk_end;
 
 static const uint64_t stripe_length = 0x10000;
@@ -3364,6 +3364,20 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     ii.transid = 1;
 
     if (!is_dir && !reparse_point.empty()) {
+        if (file_size != 0) {
+            uint32_t tag = 0;
+
+            memcpy(&tag, reparse_point.data(), min(reparse_point.size(), sizeof(tag)));
+
+            if (filename.empty())
+                filename = f.get_filename();
+
+            clear_line();
+            print(stderr, "Record {} ({}): converting it as its reparse point alone (tag {:#010x}), leaving out its {} bytes of data\n",
+                  ntfs_inode, filename, tag, file_size);
+            reparse_data_inodes++;
+        }
+
         // the file becomes the reparse buffer, and nothing of its data
         mappings.clear();
         inline_data = reparse_point;
@@ -4603,6 +4617,9 @@ static void convert(ntfs& dev, btrfs_compression_type compression,
 
     if (stale_seq_links != 0)
         print(stderr, "Kept {} names that their folder's index lists with a sequence number other than the record's; see the messages above.\n", stale_seq_links);
+
+    if (reparse_data_inodes != 0)
+        print(stderr, "Left out the data of {} files that were converted as their reparse point alone; see the messages above.\n", reparse_data_inodes);
 
     if (unlinked_index_entries != 0)
         print(stderr, "{} folder index entries list records that could not be converted there; see the messages above.\n", unlinked_index_entries);
