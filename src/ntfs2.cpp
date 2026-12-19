@@ -638,8 +638,9 @@ static void read_stream(ntfs& dev, const list<mapping>& mappings, uint64_t off, 
 }
 
 // Calls func for every file name in a directory's $I30 index, including
-// those in the index's internal nodes. Throws if the index is inconsistent.
-void read_directory_index(ntfs& dev, ntfs_file& dir, const function<void(uint64_t, const FILE_NAME&)>& func) {
+// those in the index's internal nodes, with the record number and sequence
+// number the entry gives. Throws if the index is inconsistent.
+void read_directory_index(ntfs& dev, ntfs_file& dir, const function<void(uint64_t, uint16_t, const FILE_NAME&)>& func) {
     uint32_t sector_size = dev.boot_sector->BytesPerSector;
     uint32_t cluster_size = sector_size * dev.boot_sector->SectorsPerCluster;
 
@@ -781,7 +782,7 @@ void read_directory_index(ntfs& dev, ntfs_file& dir, const function<void(uint64_
             if (offsetof(FILE_NAME, FileName) + (fn.FileNameLength * sizeof(char16_t)) > ent.stream_length)
                 throw formatted_error("index key length {} is invalid", ent.stream_length);
 
-            func(ent.file_reference.SegmentNumber, fn);
+            func(ent.file_reference.SegmentNumber, (uint16_t)ent.file_reference.SequenceNumber, fn);
 
             off += ent.entry_length;
         }

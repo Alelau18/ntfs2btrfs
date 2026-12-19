@@ -2098,11 +2098,20 @@ public:
         vector<const link_candidate*> keep;
         uint64_t left_out = 0; // the first folder whose name for the record was left out
         bool left_out_unlisted = false; // ... as its index does not list it, not as it is not converted
+        bool left_out_stale = false; // ... as its index gives the name to an earlier use of the record number
     };
+
+    // An index entry's sequence number has to match the record's, or the entry
+    // is for an earlier use of the record number. 0 means none was recorded;
+    // ntfs-3g accepts that, and so does this (ntfs3 does not).
+    static bool same_use(uint16_t entry_seq, uint16_t record_seq) {
+        return entry_seq == 0 || entry_seq == record_seq;
+    }
 
     // An index entry that no converted link used, with the name the index gives.
     struct unlinked_entry {
         uint64_t record;
+        uint16_t seq; // sequence number the entry gives, 0 for none
         u16string name;
         bool dos;
     };
@@ -2114,9 +2123,10 @@ public:
         uint64_t folder;
         bool unlisted;
         bool loop = false; // a folder whose chain of parents loops
+        bool stale = false; // the index gives the name to an earlier use of the record number
     };
 
-    choice choose_links(uint64_t inode, const vector<link_candidate>& links, bool is_dir);
+    choice choose_links(uint64_t inode, uint16_t seq, const vector<link_candidate>& links, bool is_dir);
     bool dir_converted(uint64_t dir);
     void mark_linked(uint64_t dir, uint64_t inode, u16string_view name);
     vector<unlinked_entry> unlinked_entries(uint64_t dir);
@@ -2133,6 +2143,7 @@ private:
     struct index_item {
         uint64_t record;
         uint64_t hash;
+        uint16_t seq;
         bool dos;
         bool linked; // a converted link uses this entry
     };
@@ -2170,8 +2181,8 @@ link_checker::dir_index& link_checker::get_index(uint64_t dir) {
         try {
             ntfs_file f(dev, dir);
 
-            read_directory_index(dev, f, [&](uint64_t ref, const FILE_NAME& fn) {
-                di.entries.emplace_back(ref, name_hash(u16string_view(fn.FileName, fn.FileNameLength)),
+            read_directory_index(dev, f, [&](uint64_t ref, uint16_t seq, const FILE_NAME& fn) {
+                di.entries.emplace_back(ref, name_hash(u16string_view(fn.FileName, fn.FileNameLength)), seq,
                                         fn.Namespace == file_name_type::DOS, false);
             });
 
@@ -2218,18 +2229,19 @@ bool link_checker::has_long_name(dir_index& di, uint64_t inode) {
     return false;
 }
 
-link_checker::choice link_checker::choose_links(uint64_t inode, const vector<link_candidate>& links, bool is_dir) {
+link_checker::choice link_checker::choose_links(uint64_t inode, uint16_t seq, const vector<link_candidate>& links, bool is_dir) {
     choice c;
 
     for (const auto& l : links) {
-        bool unlisted;
+        bool unlisted, stale = false;
 
         if (!dir_converted(l.parent))
             unlisted = false;
         else {
             auto& di = get_index(l.parent);
+            auto e = di.readable ? find_entry(di, inode, name_hash(l.name)) : nullptr;
 
-            if (!di.readable || find_entry(di, inode, name_hash(l.name))) {
+            if (!di.readable || (e && same_use(e->seq, seq))) {
                 if (!is_dir || c.keep.empty())
                     c.keep.push_back(&l);
 
@@ -2237,11 +2249,13 @@ link_checker::choice link_checker::choose_links(uint64_t inode, const vector<lin
             }
 
             unlisted = true;
+            stale = e != nullptr;
         }
 
         if (c.left_out == 0) {
             c.left_out = l.parent;
             c.left_out_unlisted = unlisted;
+            c.left_out_stale = stale;
         }
     }
 
@@ -2278,12 +2292,12 @@ vector<link_checker::unlinked_entry> link_checker::unlinked_entries(uint64_t dir
     try {
         ntfs_file f(dev, dir);
 
-        read_directory_index(dev, f, [&](uint64_t ref, const FILE_NAME& fn) {
+        read_directory_index(dev, f, [&](uint64_t ref, uint16_t seq, const FILE_NAME& fn) {
             u16string_view name(fn.FileName, fn.FileNameLength);
             auto e = find_entry(di, ref, name_hash(name));
 
             if (e && wanted(*e))
-                ret.emplace_back(ref, u16string(name), e->dos);
+                ret.emplace_back(ref, seq, u16string(name), e->dos);
         });
     } catch (const exception& e) {
         clear_line();
@@ -2342,7 +2356,7 @@ bool link_checker::dir_converted(uint64_t dir) {
             return true;
         });
 
-        ret = !choose_links(dir, links, true).keep.empty();
+        ret = !choose_links(dir, f.file_record->SequenceNumber, links, true).keep.empty();
     }
 
     // A "no" that came from meeting a folder still being checked, in a loop
@@ -2845,7 +2859,7 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                 return c.parent == forced->parent && c.name == forced->name;
             });
         } else {
-            choice = checker.choose_links(ntfs_inode, link_candidates, is_dir);
+            choice = checker.choose_links(ntfs_inode, f.file_record->SequenceNumber, link_candidates, is_dir);
 
             // Anything inside this folder was converted or not by what
             // dir_converted() said about it, so do the same.
@@ -2890,8 +2904,10 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
                 clear_line();
                 print(stderr, "Record {} ({}): leaving out its name in folder record {}, {}\n", ntfs_inode, filename, choice.left_out,
                       choice.left_out_unlisted ? "whose index does not list it" : "which is not converted");
-            } else // reported later, unless an index gets it converted
-                checker.skipped.insert_or_assign(ntfs_inode, link_checker::skip_reason{filename, choice.left_out, choice.left_out_unlisted});
+            } else { // reported later, unless an index gets it converted
+                checker.skipped.insert_or_assign(ntfs_inode, link_checker::skip_reason{filename, choice.left_out, choice.left_out_unlisted,
+                                                                                       false, choice.left_out_stale});
+            }
         }
 
         if (loop_parent != 0) {
@@ -3786,6 +3802,27 @@ static void link_from_indexes(root& r, ntfs& dev, runs_t& runs, ntfs_file& secur
                 continue;
             }
 
+            if (!checker.in_mft_bitmap(e.record)) {
+                not_linked(": the MFT bitmap marks the record free");
+                continue;
+            }
+
+            if (e.seq != 0) {
+                uint16_t seq;
+
+                try {
+                    seq = ntfs_file(dev, e.record).file_record->SequenceNumber;
+                } catch (const exception& ex) {
+                    not_linked(format(": the record could not be read ({})", ex.what()));
+                    continue;
+                }
+
+                if (!link_checker::same_use(e.seq, seq)) {
+                    not_linked(": the entry is for an earlier use of that record number");
+                    continue;
+                }
+            }
+
             if (inode_converted(r, e.record)) {
                 auto& ii = *(btrfs_inode_item*)r.items.at(btrfs_key{e.record + inode_offset, btrfs_key_type::INODE_ITEM, 0}).data();
 
@@ -3801,11 +3838,6 @@ static void link_from_indexes(root& r, ntfs& dev, runs_t& runs, ntfs_file& secur
                 clear_line();
                 print(stderr, "Record {}: also converting it as {} in folder record {}, whose index lists it\n", e.record, name, dir);
                 relinked_inodes++;
-                continue;
-            }
-
-            if (!checker.in_mft_bitmap(e.record)) {
-                not_linked(": the MFT bitmap marks the record free");
                 continue;
             }
 
@@ -3825,6 +3857,8 @@ static void link_from_indexes(root& r, ntfs& dev, runs_t& runs, ntfs_file& secur
 
         if (why.loop)
             print(stderr, "Skipping folder record {} ({}): its chain of parent folders, through record {}, loops\n", rec, why.path, why.folder);
+        else if (why.stale)
+            print(stderr, "Skipping orphaned record {} ({}): the index of its folder (record {}) gives that name to an earlier use of the record number\n", rec, why.path, why.folder);
         else if (why.unlisted || inode_converted(r, why.folder))
             print(stderr, "Skipping orphaned record {} ({}): the index of its folder (record {}) does not list it\n", rec, why.path, why.folder);
         else
