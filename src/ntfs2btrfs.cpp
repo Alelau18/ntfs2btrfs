@@ -140,6 +140,7 @@ static uint64_t device_size, orig_device_size;
 static bool reloc_last_sector = false;
 static uint64_t mapped_inodes = 0, rewritten_inodes = 0, inline_inodes = 0, incomplete_inodes = 0, unlisted_inodes = 0;
 static uint64_t relinked_inodes = 0, unlinked_index_entries = 0, unreadable_indexes = 0, unreread_indexes = 0;
+static uint64_t stale_seq_links = 0;
 static uint64_t last_chunk_end;
 
 static const uint64_t stripe_length = 0x10000;
@@ -2099,6 +2100,7 @@ public:
         uint64_t left_out = 0; // the first folder whose name for the record was left out
         bool left_out_unlisted = false; // ... as its index does not list it, not as it is not converted
         bool left_out_stale = false; // ... as its index gives the name to an earlier use of the record number
+        vector<pair<const link_candidate*, uint16_t>> kept_stale; // kept links whose index entry gives another sequence number, with it
     };
 
     // An index entry's sequence number has to match the record's, or the entry
@@ -2241,9 +2243,15 @@ link_checker::choice link_checker::choose_links(uint64_t inode, uint16_t seq, co
             auto& di = get_index(l.parent);
             auto e = di.readable ? find_entry(di, inode, name_hash(l.name)) : nullptr;
 
-            if (!di.readable || (e && same_use(e->seq, seq))) {
-                if (!is_dir || c.keep.empty())
+            if (!di.readable || e) {
+                if (!is_dir || c.keep.empty()) {
                     c.keep.push_back(&l);
+
+                    // The record has the name the index lists, so the entry
+                    // is its own even with another sequence number.
+                    if (e && !same_use(e->seq, seq))
+                        c.kept_stale.emplace_back(&l, e->seq);
+                }
 
                 continue;
             }
@@ -2849,6 +2857,7 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
     }
 
     vector<const link_candidate*> kept;
+    vector<pair<const link_candidate*, uint16_t>> kept_stale;
     bool relinked = false;
     uint64_t loop_parent = 0;
 
@@ -2873,6 +2882,9 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
         }
 
         kept = choice.keep;
+
+        if (!kept.empty())
+            kept_stale = choice.kept_stale;
 
         for (const auto* c : choice.keep) {
             auto name2 = utf16_to_utf8(c->name);
@@ -2932,6 +2944,16 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
 
     if (links.empty())
         return false; // don't create orphaned inodes
+
+    for (const auto& [c, entry_seq] : kept_stale) {
+        if (filename.empty())
+            filename = f.get_filename();
+
+        clear_line();
+        print(stderr, "Record {} ({}): keeping its name {} in folder record {}, whose index lists it with sequence number {} where the record has {}\n",
+              ntfs_inode, filename, utf16_to_utf8(c->name), c->parent, entry_seq, f.file_record->SequenceNumber);
+        stale_seq_links++;
+    }
 
     // Counted only now, as the warnings are only printed for a record that
     // is converted.
@@ -4578,6 +4600,9 @@ static void convert(ntfs& dev, btrfs_compression_type compression,
 
     if (relinked_inodes != 0)
         print(stderr, "Converted {} records where a folder's index lists them, not where their own file names say; see the messages above.\n", relinked_inodes);
+
+    if (stale_seq_links != 0)
+        print(stderr, "Kept {} names that their folder's index lists with a sequence number other than the record's; see the messages above.\n", stale_seq_links);
 
     if (unlinked_index_entries != 0)
         print(stderr, "{} folder index entries list records that could not be converted there; see the messages above.\n", unlinked_index_entries);
