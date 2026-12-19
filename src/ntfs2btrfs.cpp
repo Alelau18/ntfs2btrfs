@@ -2918,6 +2918,7 @@ static bool add_inode(root& r, uint64_t inode, uint64_t ntfs_inode, bool& is_dir
             if (!links.empty()) {
                 clear_line();
                 print(stderr, "Record {} ({}): leaving out its name in folder record {}, {}\n", ntfs_inode, filename, choice.left_out,
+                      choice.left_out_stale ? "whose index lists it with another sequence number" :
                       choice.left_out_unlisted ? "whose index does not list it" : "which is not converted");
             } else { // reported later, unless an index gets it converted
                 checker.skipped.insert_or_assign(ntfs_inode, link_checker::skip_reason{filename, choice.left_out, choice.left_out_unlisted,
@@ -3884,7 +3885,10 @@ static void link_from_indexes(root& r, ntfs& dev, runs_t& runs, ntfs_file& secur
                 }
 
                 if (!link_checker::same_use(e.seq, seq)) {
-                    not_linked(": the entry is for an earlier use of that record number");
+                    clear_line();
+                    print(stderr, "Folder record {} lists record {} as {}, but the entry is for an earlier use of that record number, so that name was not converted\n",
+                          dir, e.record, name);
+                    unlinked_index_entries++;
                     continue;
                 }
             }
