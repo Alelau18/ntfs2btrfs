@@ -2280,9 +2280,11 @@ vector<link_checker::unlinked_entry> link_checker::unlinked_entries(uint64_t dir
     vector<unlinked_entry> ret;
 
     // A DOS name is only wanted for a record the folder lists under no other.
+    // The root's index lists the NTFS system files; in any other folder an
+    // entry for one is wrong, and is reported.
     auto wanted = [&](const index_item& e) {
-        return !e.linked && e.record >= first_ntfs_inode && !skipped_on_purpose.contains(e.record) &&
-               (!e.dos || !has_long_name(di, e.record));
+        return !e.linked && (e.record >= first_ntfs_inode || dir != NTFS_ROOT_DIR_INODE) &&
+               !skipped_on_purpose.contains(e.record) && (!e.dos || !has_long_name(di, e.record));
     };
 
     if (!di.readable || none_of(di.entries.begin(), di.entries.end(), wanted))
@@ -3819,6 +3821,11 @@ static void link_from_indexes(root& r, ntfs& dev, runs_t& runs, ntfs_file& secur
                 print(stderr, "Folder record {} lists record {} as {}, but it was not converted{}\n", dir, e.record, name, why);
                 unlinked_index_entries++;
             };
+
+            if (e.record < first_ntfs_inode) {
+                not_linked(": that is an NTFS system file record");
+                continue;
+            }
 
             if (name_taken(r, bdir, name)) {
                 not_linked(" there: the folder already has an entry with that name");
