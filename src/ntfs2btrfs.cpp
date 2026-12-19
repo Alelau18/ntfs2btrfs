@@ -139,7 +139,7 @@ static list<relocation> relocs;
 static uint64_t device_size, orig_device_size;
 static bool reloc_last_sector = false;
 static uint64_t mapped_inodes = 0, rewritten_inodes = 0, inline_inodes = 0, incomplete_inodes = 0, unlisted_inodes = 0;
-static uint64_t relinked_inodes = 0, unlinked_index_entries = 0, unreadable_indexes = 0;
+static uint64_t relinked_inodes = 0, unlinked_index_entries = 0, unreadable_indexes = 0, unreread_indexes = 0;
 static uint64_t last_chunk_end;
 
 static const uint64_t stripe_length = 0x10000;
@@ -2303,6 +2303,7 @@ vector<link_checker::unlinked_entry> link_checker::unlinked_entries(uint64_t dir
         clear_line();
         print(stderr, "Could not read the index of folder record {} again: {}\n", dir, e.what());
         ret.clear();
+        unreread_indexes++;
     }
 
     return ret;
@@ -4573,6 +4574,9 @@ static void convert(ntfs& dev, btrfs_compression_type compression,
 
     if (unlinked_index_entries != 0)
         print(stderr, "{} folder index entries list records that could not be converted there; see the messages above.\n", unlinked_index_entries);
+
+    if (unreread_indexes != 0)
+        print(stderr, "Could not read the index of {} folders a second time, so what only their index lists was not converted; see the messages above.\n", unreread_indexes);
 
     if (unreadable_indexes != 0)
         print(stderr, "Could not read the index of {} folders, so their entries were converted without checking them against it; see the messages above.\n", unreadable_indexes);
